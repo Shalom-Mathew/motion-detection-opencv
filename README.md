@@ -2,7 +2,7 @@
 
 Watches a webcam or video file, boxes anything that moves, and logs every motion event (start, end, duration, frames, peak area) to CSV. Optionally it also writes a per-frame timeline and an annotated video. It comes with a "Nightwatch" Streamlit console for exploring a run frame by frame.
 
-**Live app:** RENDER_URL · **Recorded replay (no server):** PAGES_URL
+**Live app:** RENDER_URL · **Recorded replay (no server):** https://motion-detection-demo.pages.dev
 
 ![Overview](docs/screenshots/ui_nightwatch_overview.jpg)
 
