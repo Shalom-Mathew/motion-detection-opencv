@@ -18,6 +18,10 @@ Watches a webcam or video file, boxes anything that moves, and logs every motion
   - Accuracy against ground truth on the synthetic clip.
   - A frame inspector that shows every pipeline stage.
   - Event and CSV downloads, a background-model comparison, and a performance view.
+- **Live camera mode** (sidebar: Mode → Live camera), same detector and overlay as the recorded demo, with live metrics, a moving-area sparkline, the event log and CSV downloads:
+  - **Camera on this computer:** cameras are probed by index (0–3) with `cv2.VideoCapture` and listed with their resolution; pick one and press Start.
+  - **Browser camera:** the viewer's own camera (getUserMedia). Each frame goes to the Python backend as a JPEG and comes back annotated, one frame in flight at a time. This is the live mode of the hosted app, whose server has no camera.
+  - **Replay fallback:** when no camera is found, the pedestrian sample is replayed in real time as a live feed.
 
 ![Frame inspector](docs/screenshots/ui_nightwatch_inspector.jpg)
 
@@ -36,7 +40,7 @@ venv\Scripts\python -m pip install -r cv_project\requirements.txt
 venv\Scripts\python -m streamlit run app.py
 ```
 
-Start it from the project folder so the theme in `.streamlit/config.toml` is used. Pick the pedestrian sample (downloaded automatically from OpenCV's public samples), the synthetic ground-truth clip, or upload your own video.
+Start it from the project folder so the theme in `.streamlit/config.toml` is used. Pick the pedestrian sample (downloaded automatically from OpenCV's public samples), the synthetic ground-truth clip, or upload your own video. Switch **Mode** to **Live camera** for the webcam demo. The browser camera needs `localhost` or https, which both the local app and Render provide.
 
 ### Command line
 
@@ -69,11 +73,14 @@ venv\Scripts\python cv_project\motion_detection.py --source sample_data\vtest.av
 | `cv_project/motion_detection_legacy.py` | The original 90-line webcam script, unchanged |
 | `cv_project/make_sample_video.py` | Builds a synthetic clip with motion in frames 60–119 and 150–209 |
 | `app.py` | Streamlit console (theme notes in `THEME.md`) |
+| `live.py` | Live camera page: local camera, browser camera, real-time replay |
+| `browser_camera/` | Streamlit component (plain HTML/JS, no build step) that streams browser camera frames to the backend |
 | `tests/` | Detector tests (synthetic ground truth, fake camera) and a headless UI test |
 
 ## Results
 
 - **Synthetic clip:** both events were found at exactly frames 60–120 and 150–210. Frame-level precision and recall are 100%, with 0 frames of boundary error.
+- **Live, laptop webcam (640×480):** about 27 fps with the detector at 1.2 ms per frame. Browser camera through the local server: about 9 fps round trip at 40–60 ms per frame including JPEG upload and download.
 - **Pedestrian video** (OpenCV `vtest.avi`, 795 frames, 79.5 s): processed in about 6 s, roughly 13× real time at about 130 fps, with the detector taking 1.6 ms per frame. The `running` background cut empty ghost boxes from 5.7 to 3.7 regions per frame.
 
 ## Tests
@@ -81,9 +88,10 @@ venv\Scripts\python cv_project\motion_detection.py --source sample_data\vtest.av
 ```powershell
 venv\Scripts\python tests\test_motion.py
 venv\Scripts\python tests\test_app.py
+venv\Scripts\python tests\test_live.py
 ```
 
-6 detector tests and 2 UI tests. The webcam tests use a scripted fake camera, so no hardware is needed.
+6 detector tests, 2 UI tests and 4 live-mode tests. The webcam tests use a scripted fake camera, so no hardware is needed. The live tests feed the synthetic clip through the browser-camera path frame by frame (events match the ground truth exactly), check the no-camera fallback, replay the sample in real time, and run 10 s on camera 0 when one exists (skipped otherwise).
 
 ## Tech
 

@@ -16,7 +16,7 @@ def btn(at, label):
 def test_synthetic_flow():
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=300).run()
     assert not at.exception, at.exception
-    at.sidebar.radio[0].set_value("Synthetic clip with known ground truth").run()
+    at.radio(key="video").set_value("Synthetic clip with known ground truth").run()
     btn(at, "Detect motion").click().run()
     assert not at.exception, at.exception
     m = {x.label: x.value for x in at.metric}

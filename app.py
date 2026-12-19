@@ -89,10 +89,48 @@ def run(path: Path, min_area, threshold, bg, max_frames, live=True, keep_frames=
     return res, wall, frames, stages
 
 
+def ensure_sample(path: Path) -> Path:
+    """Sample videos are not stored in git: regenerate the synthetic one, fetch OpenCV's public vtest.avi."""
+    if not path.exists():
+        path.parent.mkdir(exist_ok=True)
+        if "synthetic" in path.name:
+            gen.make(str(path))
+        else:
+            import urllib.request
+            with st.spinner("Downloading OpenCV sample video (8 MB)…"):
+                urllib.request.urlretrieve("https://github.com/opencv/opencv/raw/4.x/samples/data/vtest.avi", path)
+    return path
+
+
 # -------------------------------------------------------------- sidebar ----
 with st.sidebar:
-    st.header("Input")
-    choice = st.radio("Video", list(SAMPLES) + ["Upload your own"])
+    mode = st.radio("Mode", ["Recorded video", "Live camera"], horizontal=True, key="mode",
+                    help="Live camera: a camera on this computer, your browser's camera, "
+                         "or a real-time replay of the sample when no camera is found")
+    if mode == "Live camera":
+        st.header("Detector")
+        params = dict(
+            min_area=st.slider("Minimum object area (px²)", 200, 20000, 3000, 100, key="live_area",
+                               help="Contours smaller than this are ignored. At 640×480 a person is roughly 10–60k px²"),
+            threshold=st.slider("Pixel difference threshold", 5, 100, 30, key="live_thr"),
+            bg=st.radio("Background model", ["running", "first"], horizontal=True, key="live_bg",
+                        help="running = adapts to lighting changes and to things that stay still; "
+                             "first = first frame forever (original project)"))
+        st.caption("Same pipeline as the recorded demo: grayscale → blur → |frame − background| → threshold → "
+                   "dilate → contours ≥ min area.")
+    else:
+        st.header("Input")
+        choice = st.radio("Video", list(SAMPLES) + ["Upload your own"], key="video")
+
+if mode == "Live camera":
+    st.markdown("<div class='nw-hero'><h1><span class='nw-rec'></span>MOTION DETECTION · LIVE</h1>"
+                "<p>camera on this computer · your browser camera · replay fallback</p></div>",
+                unsafe_allow_html=True)
+    from live import live_page
+    live_page(params, ensure_sample(SAMPLES["Pedestrians (OpenCV sample, real camera)"]))
+    st.stop()
+
+with st.sidebar:
     if choice == "Upload your own":
         up = st.file_uploader("Video file", type=["mp4", "avi", "mov", "mkv", "webm"])
         path = None
@@ -100,16 +138,7 @@ with st.sidebar:
             path = Path(tempfile.gettempdir()) / f"motion_demo_{up.name}"
             path.write_bytes(up.getvalue())
     else:
-        path = SAMPLES[choice]
-        if not path.exists():
-            path.parent.mkdir(exist_ok=True)
-            if "Synthetic" in choice:
-                gen.make(str(path))
-            else:   # public OpenCV sample video, not stored in git
-                import urllib.request
-                with st.spinner("Downloading OpenCV sample video (8 MB)…"):
-                    urllib.request.urlretrieve(
-                        "https://github.com/opencv/opencv/raw/4.x/samples/data/vtest.avi", path)
+        path = ensure_sample(SAMPLES[choice])
     st.header("Detector")
     min_area = st.slider("Minimum object area (px²)", 200, 20000, 1500 if "Pedestrian" in choice else 5000, 100,
                          help="Contours smaller than this are ignored (noise, leaves, compression artefacts)")
