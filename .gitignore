@@ -1,0 +1,11 @@
+venv/
+__pycache__/
+*.pyc
+# runtime output
+output/
+Time_of_movements.csv
+# sample videos: vtest.avi is OpenCV's public sample (opencv/samples/data), synthetic one is regenerated
+sample_data/*.avi
+.env
+# course report, slides and certificate: kept locally, not published
+documentation/

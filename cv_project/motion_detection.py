@@ -1,0 +1,228 @@
+"""Motion detection with OpenCV (background subtraction by frame differencing).
+
+Same algorithm as the original script (kept in motion_detection_legacy.py):
+grayscale -> Gaussian blur -> absdiff against a background frame -> threshold
+-> dilate -> contours; any contour larger than --min-area counts as motion.
+Motion start/end times are written to CSV.
+
+Changes vs. the original:
+  * works on video files as well as a webcam (original crashed at end of a file)
+  * a motion event still open when the stream ends is closed (original crashed
+    with IndexError on an odd number of timestamps)
+  * runs headless (--no-display) and can write an annotated video
+  * per-event duration / peak area, plus an optional per-frame timeline CSV
+  * optional running-average background (--bg running): handles lighting drift
+    and removes "ghost" boxes left by objects that were in the first frame
+
+Usage:
+  python motion_detection.py                                   # webcam 0, windows, press q
+  python motion_detection.py --source ../sample_data/vtest.avi --no-display \
+         --csv Time_of_movements.csv --timeline timeline.csv --out annotated.mp4
+"""
+from __future__ import annotations
+
+import argparse
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+
+import cv2
+import pandas as pd
+
+
+@dataclass
+class MotionResult:
+    events: pd.DataFrame          # Start, End, Duration_s, Start_frame, End_frame, Peak_area
+    timeline: pd.DataFrame        # frame, time, motion, motion_area, regions
+    fps: float
+    frames: int
+    meta: dict = field(default_factory=dict)
+
+
+def _open(source, is_cam: bool):
+    """Open a file or webcam. On Windows the default (MSMF) backend sometimes fails
+    for webcams where DirectShow works, so fall back to it."""
+    cap = cv2.VideoCapture(int(source) if is_cam else str(source))
+    if is_cam and not cap.isOpened() and hasattr(cv2, "CAP_DSHOW"):
+        cap = cv2.VideoCapture(int(source), cv2.CAP_DSHOW)
+    return cap
+
+
+def _to_bgr(frame):
+    """Accept gray / BGRA frames from unusual cameras or files."""
+    if frame.ndim == 2:
+        return cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+    if frame.shape[2] == 4:
+        return cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+    return frame
+
+
+def detect_motion(source=0, min_area: int = 10000, threshold: int = 30, blur: int = 21,
+                  bg: str = "first", alpha: float = 0.05, display: bool = False,
+                  out_video: str | None = None, max_frames: int = 0,
+                  start_time: datetime | None = None, on_frame=None,
+                  warmup: int | None = None, max_read_failures: int | None = None) -> MotionResult:
+    """Run motion detection over a webcam index or a video file path.
+
+    on_frame(idx, annotated_bgr, row, stages) is called after every processed frame
+    (row = the timeline entry, stages = gray/diff/thresh images); return False to stop.
+
+    Robustness: webcams get `warmup` frames (default 10) to settle auto-exposure before
+    the background is taken, transient read failures are retried (default 30 in a row,
+    then one reopen), and frames whose size changes mid-stream are resized.
+    """
+    is_cam = isinstance(source, int) or str(source).isdigit()
+    warmup = (10 if is_cam else 0) if warmup is None else warmup
+    max_read_failures = (30 if is_cam else 0) if max_read_failures is None else max_read_failures
+    cap = _open(source, is_cam)
+    if not cap.isOpened():
+        raise IOError(f"Cannot open video source {source!r}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+    if fps <= 1 or fps > 240:
+        fps = 30.0
+    t0 = start_time or datetime.now()
+
+    def stamp(idx: int) -> datetime:
+        # webcam: real wall-clock time; file: position inside the video
+        return datetime.now() if is_cam else t0 + timedelta(seconds=idx / fps)
+
+    background = None
+    writer = None
+    prev_motion = 0
+    events, timeline = [], []
+    current = None                # open event dict
+    idx = -1
+    dropped, fails, reopened, skipped = 0, 0, False, 0
+    while max_frames <= 0 or idx + 1 < max_frames:
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            # file: end of video. webcam: often a transient hiccup -> retry, then reopen once
+            fails += 1
+            dropped += 1
+            if fails <= max_read_failures:
+                time.sleep(0.01)
+                continue
+            if is_cam and not reopened:
+                cap.release()
+                cap = _open(source, is_cam)
+                reopened, fails = True, 0
+                continue
+            break
+        fails = 0
+        if skipped < warmup:          # let webcam exposure / white balance settle
+            skipped += 1
+            continue
+        idx += 1
+        tic = time.perf_counter()
+        frame = _to_bgr(frame)
+        gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (blur, blur), 0)
+        if background is None:
+            background = gray.astype("float32")
+            continue
+        if gray.shape != background.shape[:2]:   # resolution changed mid-stream
+            gray = cv2.resize(gray, (background.shape[1], background.shape[0]))
+            frame = cv2.resize(frame, (background.shape[1], background.shape[0]))
+
+        diff = cv2.absdiff(cv2.convertScaleAbs(background), gray)
+        thresh = cv2.dilate(cv2.threshold(diff, threshold, 255, cv2.THRESH_BINARY)[1], None, iterations=2)
+        cnts, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        area, regions = 0.0, 0
+        for c in cnts:
+            a = cv2.contourArea(c)
+            if a < min_area:
+                continue
+            regions += 1
+            area += a
+            x, y, w, h = cv2.boundingRect(c)
+            cv2.rectangle(frame, (x, y), (x + w, y + h), (20, 15, 11), 4)     # dark edge +
+            cv2.rectangle(frame, (x, y), (x + w, y + h), (32, 176, 255), 2)   # amber box (#FFB020)
+        motion = int(regions > 0)
+        now = stamp(idx)
+
+        if motion and not prev_motion:
+            current = {"Start": now, "Start_frame": idx, "Peak_area": area}
+        elif motion and current is not None:
+            current["Peak_area"] = max(current["Peak_area"], area)
+        elif not motion and prev_motion and current is not None:
+            current.update(End=now, End_frame=idx)
+            events.append(current)
+            current = None
+        prev_motion = motion
+        row = {"frame": idx, "time": now, "motion": motion, "motion_area": area,
+               "regions": regions}
+        timeline.append(row)
+
+        if bg == "running":   # slowly absorb the scene, so "ghosts" of objects in frame 0 fade
+            cv2.accumulateWeighted(gray, background, alpha)
+
+        status = "MOTION" if motion else "no motion"
+        text = f"{status}  {now:%H:%M:%S.%f}"[:-4]
+        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
+        # motion = amber banner with dark text, still = slate banner with light text
+        bg_col, fg_col = ((32, 176, 255), (20, 15, 11)) if motion else ((36, 27, 20), (201, 167, 127))
+        cv2.rectangle(frame, (4, 4), (16 + tw, 14 + th), bg_col, -1)
+        cv2.putText(frame, text, (10, 9 + th), cv2.FONT_HERSHEY_SIMPLEX, 0.7, fg_col, 2)
+        row["proc_ms"] = round((time.perf_counter() - tic) * 1e3, 3)
+        if on_frame is not None and on_frame(
+                idx, frame, row, {"gray": gray, "diff": diff, "thresh": thresh}) is False:
+            break
+        if out_video:
+            if writer is None:
+                h, w = frame.shape[:2]
+                writer = cv2.VideoWriter(out_video, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+            writer.write(frame)
+        if display:
+            cv2.imshow("Gray Frame", gray)
+            cv2.imshow("Difference Frame", diff)
+            cv2.imshow("Threshold Frame", thresh)
+            cv2.imshow("Color Frame", frame)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+
+    if current is not None:       # stream ended while motion was ongoing
+        current.update(End=stamp(idx), End_frame=idx)
+        events.append(current)
+    cap.release()
+    if writer:
+        writer.release()
+    if display:
+        cv2.destroyAllWindows()
+
+    ev = pd.DataFrame(events, columns=["Start", "End", "Start_frame", "End_frame", "Peak_area"])
+    ev.insert(2, "Duration_s", (ev["End"] - ev["Start"]).dt.total_seconds().round(3) if len(ev) else [])
+    return MotionResult(ev, pd.DataFrame(timeline), fps, idx + 1,
+                        {"source": str(source), "min_area": min_area, "threshold": threshold, "bg": bg,
+                         "dropped_reads": dropped if is_cam else 0, "warmup_frames": skipped,
+                         "reopened": reopened})
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="OpenCV motion detector")
+    ap.add_argument("--source", default="0", help="webcam index or video file path")
+    ap.add_argument("--min-area", type=int, default=10000, help="min contour area in px")
+    ap.add_argument("--threshold", type=int, default=30, help="pixel difference threshold")
+    ap.add_argument("--bg", choices=["first", "running"], default="first",
+                    help="background model: first frame (original) or running average")
+    ap.add_argument("--csv", default="Time_of_movements.csv", help="motion events CSV")
+    ap.add_argument("--timeline", help="optional per-frame CSV")
+    ap.add_argument("--out", help="optional annotated output video (.mp4)")
+    ap.add_argument("--no-display", action="store_true", help="do not open OpenCV windows")
+    ap.add_argument("--max-frames", type=int, default=0)
+    a = ap.parse_args(argv)
+
+    res = detect_motion(a.source, a.min_area, a.threshold, bg=a.bg, display=not a.no_display,
+                        out_video=a.out, max_frames=a.max_frames)
+    res.events.to_csv(a.csv)
+    if a.timeline:
+        res.timeline.to_csv(a.timeline, index=False)
+    moving = int(res.timeline["motion"].sum()) if len(res.timeline) else 0
+    print(f"Processed {res.frames} frames @ {res.fps:.1f} fps; motion in {moving} frames; "
+          f"{len(res.events)} event(s) -> {a.csv}")
+    if len(res.events):
+        print(res.events.to_string())
+    return res
+
+
+if __name__ == "__main__":
+    main()

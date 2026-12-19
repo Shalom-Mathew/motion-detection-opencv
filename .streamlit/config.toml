@@ -1,0 +1,30 @@
+# Theme "Nightwatch" (motion detection): dark surveillance console, amber accent, slate neutrals.
+# Token reference: THEME.md
+[theme]
+base = "dark"
+primaryColor = "#FFB020"
+backgroundColor = "#0B0F14"
+secondaryBackgroundColor = "#141B24"
+textColor = "#D7E0EA"
+linkColor = "#FFC85C"
+borderColor = "#243040"
+font = "sans-serif"
+headingFont = "monospace"
+codeFont = "monospace"
+headingFontWeights = [700, 600, 600]
+baseRadius = "4px"
+showWidgetBorder = true
+orangeColor = "#FFB020"
+yellowColor = "#FFB020"
+greenColor = "#8FD694"
+redColor = "#FF6B4A"
+blueColor = "#7FA7C9"
+chartCategoricalColors = ["#FFB020", "#7FA7C9", "#8FD694", "#FF6B4A", "#5C6B7A", "#FFD98A"]
+chartSequentialColors = ["#141B24", "#2A2416", "#4A3814", "#6B4D12", "#8F6410", "#B47B0E", "#D9930C", "#FFB020", "#FFC85C", "#FFE0A3"]
+
+[theme.sidebar]
+backgroundColor = "#0F141B"
+secondaryBackgroundColor = "#18212C"
+
+[browser]
+gatherUsageStats = false
