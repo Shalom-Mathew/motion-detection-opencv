@@ -34,11 +34,26 @@
     key = k; V = D[k];
     rowAt = new Map(V.timeline.frame.map((f, i) => [f, i]));
     seek.max = V.frames - 1;
-    video.src = V.video || `assets/${k}.mp4`;
-    video.playbackRate = +$("speed").value;
+    setSource(k, V.video || `assets/${k}.mp4`);
     shownFrame = shownSample = -1;
     drawTimeline();
     show(0, true);
+  }
+
+  // The clips are small (2.3 MB + 0.1 MB), so they are downloaded whole and played from a blob URL:
+  // that is seekable on any host, also one that ignores HTTP Range requests (seeking then fails).
+  const blobs = {};
+  function setSource(k, url) {
+    const apply = (src) => { if (key !== k) return; video.src = src; video.playbackRate = +$("speed").value; };
+    if (blobs[k]) return apply(blobs[k]);
+    apply(url);                          // starts playing at once; swapped for the blob when it is in
+    fetch(url).then((r) => (r.ok ? r.blob() : Promise.reject(r.status))).then((b) => {
+      blobs[k] = URL.createObjectURL(b);
+      if (key !== k) return;
+      const t = video.currentTime, playing = !video.paused;
+      apply(blobs[k]);
+      video.addEventListener("loadedmetadata", () => { video.currentTime = t; if (playing) video.play(); }, { once: true });
+    }).catch(() => {});                  // keep streaming the URL
   }
 
   function show(frame, force) {
