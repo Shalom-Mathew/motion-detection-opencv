@@ -159,7 +159,7 @@
   const C = D.compare;
   const keys = Object.keys(C.frames);
   $("compare").innerHTML = keys.map((k) => ["first", "running"].map((m) =>
-    `<figure><img src="${C.frames[k][m].src}" alt="frame ${k}, ${m} background"><figcaption>frame ${k} · <b>${m}</b> background · ${C.frames[k][m].regions} boxes</figcaption></figure>`).join("")).join("");
+    `<figure><img loading="lazy" decoding="async" width="400" height="300" src="${C.frames[k][m].src}" alt="frame ${k}, ${m} background"><figcaption>frame ${k} · <b>${m}</b> background · ${C.frames[k][m].regions} boxes</figcaption></figure>`).join("")).join("");
   (() => {
     const n = C.first.regions.length, Wd = 1000, Hd = 140, mx = Math.max(...C.first.regions, ...C.running.regions) + 1;
     const line = (arr) => arr.map((v, i) => `${i ? "L" : "M"}${(Wd * i / n).toFixed(1)},${(Hd - 18 - (Hd - 30) * v / mx).toFixed(1)}`).join(" ");

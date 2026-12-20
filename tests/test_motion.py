@@ -48,6 +48,8 @@ def test_mog2_downscale_and_reader_thread():
         base = detect_motion(clip, min_area=5000)
         inline = detect_motion(clip, min_area=5000, threaded=False)      # same frames, same results
         assert base.timeline.drop(columns=["proc_ms", "time"]).equals(inline.timeline.drop(columns=["proc_ms", "time"]))
+        auto = detect_motion(clip, min_area=5000, proc_width=-1)          # 640 px clip: auto = full size
+        assert base.timeline.drop(columns=["proc_ms", "time"]).equals(auto.timeline.drop(columns=["proc_ms", "time"]))
         for kw in (dict(bg="mog2"), dict(proc_width=320), dict(proc_width=320, bg="mog2")):
             res = detect_motion(clip, min_area=5000, **kw)
             got = list(zip(res.events.Start_frame, res.events.End_frame))
@@ -55,6 +57,15 @@ def test_mog2_downscale_and_reader_thread():
         # areas stay in full-frame px² when detecting on a downscaled copy (block = 120x120 = 14,400)
         small = detect_motion(clip, min_area=5000, proc_width=320)
         assert abs(small.timeline.motion_area.max() - base.timeline.motion_area.max()) / base.timeline.motion_area.max() < 0.1
+
+
+def test_threads_setting():
+    import motion_detection as md
+    before = md.cv2.getNumThreads()
+    try:
+        assert md.set_threads(1) == 1
+    finally:
+        md.cv2.setNumThreads(before)
 
 
 def test_stop_early_releases_capture():

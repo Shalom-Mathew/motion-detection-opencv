@@ -12,3 +12,5 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.11.9"
+      - key: MOTION_CV_THREADS      # one OpenCV thread: about 4x more frames per CPU-second on the 0.1 CPU plan
+        value: "1"

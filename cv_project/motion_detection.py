@@ -1,23 +1,16 @@
-"""Motion detection with OpenCV (background subtraction by frame differencing).
+"""Motion detection with OpenCV.
 
-Same algorithm as the original script (kept in motion_detection_legacy.py):
-grayscale -> Gaussian blur -> absdiff against a background frame -> threshold
--> dilate -> contours; any contour larger than --min-area counts as motion.
-Motion start/end times are written to CSV.
+Pipeline per frame: grayscale -> Gaussian blur -> compare with a background model
+-> threshold -> dilate -> external contours; every contour of at least --min-area
+px² is a moving object (boxed in amber). A motion event runs from the first frame
+with an object to the first frame without one; events go to CSV.
 
-Changes vs. the original:
-  * works on video files as well as a webcam (original crashed at end of a file)
-  * a motion event still open when the stream ends is closed (original crashed
-    with IndexError on an odd number of timestamps)
-  * runs headless (--no-display) and can write an annotated video
-  * per-event duration / peak area, plus an optional per-frame timeline CSV
-  * optional running-average background (--bg running): handles lighting drift
-    and removes "ghost" boxes left by objects that were in the first frame
-  * optional OpenCV MOG2 background subtractor (--bg mog2): a per-pixel Gaussian
-    mixture per pixel, more robust to flicker and repetitive background motion
-  * optional downscaled processing (--proc-width): detection runs on a smaller
-    frame, boxes are drawn on the full frame, areas stay in full-frame px²
-  * frames are decoded in a reader thread, so decoding overlaps detection
+  * sources: a video file or a webcam index (webcam warm-up, retries, one reopen)
+  * background models (--bg): first frame, running average, or OpenCV MOG2
+  * --proc-width: detect on a downscaled copy; boxes and areas stay in full-frame units
+  * decoding runs in a reader thread (bounded queue, no frame dropped)
+  * OpenCV worker threads: MOTION_CV_THREADS (set to 1 on small CPU quotas, see set_threads)
+  * outputs: events CSV, optional per-frame timeline CSV and annotated video
 
 Usage:
   python motion_detection.py                                   # webcam 0, windows, press q
@@ -27,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import queue
 import threading
 import time
@@ -35,6 +29,26 @@ from datetime import datetime, timedelta
 
 import cv2
 import pandas as pd
+
+
+AUTO = -1                     # proc_width: downscale only large frames
+AUTO_WIDTH, AUTO_ABOVE = 640, 1280
+
+
+def set_threads(n: int | None = None) -> int:
+    """Number of OpenCV worker threads. OpenCV uses every core by default: on a 12-thread laptop that is
+    about 4x the CPU time per frame for 1.4x the speed, and on a host with a small CPU quota (Render free:
+    0.1 CPU) the extra threads only queue up. n=None reads MOTION_CV_THREADS (unset: OpenCV's default)."""
+    if n is None:
+        env = os.environ.get("MOTION_CV_THREADS", "").strip()
+        if not env:
+            return cv2.getNumThreads()
+        n = int(env)
+    cv2.setNumThreads(n)
+    return cv2.getNumThreads()
+
+
+set_threads()
 
 
 @dataclass
@@ -80,8 +94,12 @@ class MotionDetector:
         if bg not in self.BG_MODELS:
             raise ValueError(f"bg must be one of {self.BG_MODELS}, got {bg!r}")
         self.min_area, self.threshold, self.blur, self.bg, self.alpha = min_area, threshold, blur, bg, alpha
-        self.proc_width = proc_width      # 0 = process at full size; else downscale wider frames to this width
+        # 0 = full size; N = downscale wider frames to N px; AUTO (-1) = 640 px only for frames wider than 1280 px
+        # (measured: on 768 px video the resize costs more than the smaller blur saves)
+        self.proc_width = proc_width
+        self.annotate = True              # False: skip drawing boxes / banner (nobody looks at the frames)
         self._mog = None
+        self._bg8 = None                  # uint8 copy of the float background, refreshed when it changes
         self.clock = clock or (lambda idx: datetime.now())
         self.background = None
         self.idx = -1
@@ -97,10 +115,10 @@ class MotionDetector:
         frame = _to_bgr(frame)
         blur = self.blur
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        if self.proc_width and gray.shape[1] > self.proc_width:      # detect on a smaller copy
-            gray = cv2.resize(gray, (self.proc_width, round(gray.shape[0] * self.proc_width / gray.shape[1])),
-                              interpolation=cv2.INTER_AREA)
-            blur = max(3, round(blur * self.proc_width / frame.shape[1]) | 1)   # same blur in scene units
+        pw = self.proc_width if self.proc_width >= 0 else (AUTO_WIDTH if frame.shape[1] > AUTO_ABOVE else 0)
+        if pw and gray.shape[1] > pw:                                # detect on a smaller copy
+            gray = cv2.resize(gray, (pw, round(gray.shape[0] * pw / gray.shape[1])), interpolation=cv2.INTER_AREA)
+            blur = max(3, round(blur * pw / frame.shape[1]) | 1)   # same blur in scene units
         gray = cv2.GaussianBlur(gray, (blur, blur), 0)
         if self.background is None:
             self.background = gray.astype("float32")
@@ -110,7 +128,7 @@ class MotionDetector:
         background = self.background
         if gray.shape != background.shape[:2]:   # resolution changed mid-stream
             gray = cv2.resize(gray, (background.shape[1], background.shape[0]))
-            if not self.proc_width:
+            if not pw:
                 frame = cv2.resize(frame, (background.shape[1], background.shape[0]))
 
         if self.bg == "mog2":
@@ -119,7 +137,9 @@ class MotionDetector:
             diff = self._mog.apply(gray)
             thresh = cv2.dilate(cv2.threshold(diff, 200, 255, cv2.THRESH_BINARY)[1], None, iterations=2)
         else:
-            diff = cv2.absdiff(cv2.convertScaleAbs(background), gray)
+            if self._bg8 is None or self._bg8.shape != gray.shape:
+                self._bg8 = cv2.convertScaleAbs(background)
+            diff = cv2.absdiff(self._bg8, gray)
             thresh = cv2.dilate(cv2.threshold(diff, self.threshold, 255, cv2.THRESH_BINARY)[1], None, iterations=2)
         cnts, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
@@ -132,6 +152,8 @@ class MotionDetector:
                 continue
             regions += 1
             area += a * sx * sy
+            if not self.annotate:
+                continue
             x, y, w, h = cv2.boundingRect(c)
             x, y, w, h = round(x * sx), round(y * sy), round(w * sx), round(h * sy)
             cv2.rectangle(frame, (x, y), (x + w, y + h), (20, 15, 11), 4)     # dark edge +
@@ -153,6 +175,10 @@ class MotionDetector:
 
         if self.bg == "running":   # slowly absorb the scene, so "ghosts" of objects in frame 0 fade
             cv2.accumulateWeighted(gray, background, self.alpha)
+            self._bg8 = None
+        if not self.annotate:
+            row["proc_ms"] = round((time.perf_counter() - tic) * 1e3, 3)
+            return frame, row, {"gray": gray, "diff": diff, "thresh": thresh}
 
         status = "MOTION" if motion else "no motion"
         text = f"{status}  {now:%H:%M:%S.%f}"[:-4]
@@ -227,7 +253,7 @@ def detect_motion(source=0, min_area: int = 10000, threshold: int = 30, blur: in
     realtime=True paces a video file at its own frame rate (replaying a file as a live feed).
     detector: pass your own MotionDetector to read its events while the run is going on
     (its clock is replaced by this source's clock; min_area etc. then come from it).
-    proc_width: detect on frames downscaled to this width (0 = full size).
+    proc_width: detect on frames downscaled to this width (0 = full size, -1 = auto: 640 px above 1280 px).
     threaded: decode in a reader thread (bounded queue of queue_size frames, no frames dropped),
     so decoding overlaps detection. threaded=False reads inline (same results, slower).
     The camera / file is always released, also when on_frame raises.
@@ -249,6 +275,8 @@ def detect_motion(source=0, min_area: int = 10000, threshold: int = 30, blur: in
 
     det = detector or MotionDetector(min_area, threshold, blur, bg, alpha, proc_width=proc_width)
     det.clock = stamp
+    if detector is None:              # nothing looks at the frames: skip drawing boxes and banner
+        det.annotate = bool(on_frame or out_video or display)
     stats = {"dropped": 0, "reopened": False, "skipped": 0}
     stop = threading.Event()
     frames: queue.Queue = queue.Queue(maxsize=queue_size)
@@ -368,8 +396,9 @@ def main(argv=None):
     ap.add_argument("--min-area", type=int, default=10000, help="min contour area in px")
     ap.add_argument("--threshold", type=int, default=30, help="pixel difference threshold")
     ap.add_argument("--bg", choices=list(MotionDetector.BG_MODELS), default="first",
-                    help="background model: first frame (original), running average, or OpenCV MOG2")
-    ap.add_argument("--proc-width", type=int, default=0, help="detect on frames downscaled to this width")
+                    help="background model: first frame, running average, or OpenCV MOG2")
+    ap.add_argument("--proc-width", type=int, default=0,
+                    help="detect on frames downscaled to this width (0 = full size, -1 = auto)")
     ap.add_argument("--csv", default="Time_of_movements.csv", help="motion events CSV")
     ap.add_argument("--timeline", help="optional per-frame CSV")
     ap.add_argument("--out", help="optional annotated output video (.mp4)")

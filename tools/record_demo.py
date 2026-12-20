@@ -58,7 +58,7 @@ def encode_video(path, out, params, bg="running"):
     h = int(first.shape[0] * VIDEO_W / first.shape[1]) // 2 * 2
     proc = subprocess.Popen([ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
                              "-s", f"{VIDEO_W}x{h}", "-r", f"{fps}", "-i", "-", "-c:v", "libx264", "-preset", "slow",
-                             "-crf", "27", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(out)],
+                             "-crf", "30", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(out)],
                             stdin=subprocess.PIPE)
     put = lambda img: proc.stdin.write(cv2.resize(img, (VIDEO_W, h), interpolation=cv2.INTER_AREA).tobytes())
     put(first)
@@ -82,7 +82,7 @@ def record(path, tag, every, params, bg="running", keep=True):
 
     def on_frame(idx, frame, row, st):
         if keep and idx % every == 0:
-            frames.append({"frame": idx, "src": jpg(frame, f"{tag}_{idx:04d}.jpg", 400),
+            frames.append({"frame": idx,             # the annotated frames themselves are in the mp4
                            "mask": jpg(st["thresh"], f"{tag}_{idx:04d}_mask.jpg", 200, 50),
                            "diff": jpg(cv2.normalize(st["diff"], None, 0, 255, cv2.NORM_MINMAX),
                                        f"{tag}_{idx:04d}_diff.jpg", 200, 50)})

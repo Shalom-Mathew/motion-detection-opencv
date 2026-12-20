@@ -102,11 +102,12 @@ def _run_capture(source, label: str, params: dict, seconds: int, realtime: bool)
     ss.live_det, ss.live_label = det, label
     feed, mbox, cbox = st.empty(), st.empty(), st.empty()
     stop = threading.Event()
-    latest = {"jpg": None, "idx": -1, "motion": False, "n": 0, "err": None}
+    latest = {"cur": None, "n": 0, "err": None}
     t0 = time.perf_counter()
 
     def on_frame(idx, frame, row, stages):
-        latest.update(jpg=jpeg(frame), idx=idx, motion=bool(row["motion"]), n=latest["n"] + 1)
+        latest["cur"] = (idx, frame, bool(row["motion"]))     # encoded by the page thread, only if shown
+        latest["n"] += 1
         return not stop.is_set() and time.perf_counter() - t0 < seconds
 
     def work():
@@ -119,19 +120,22 @@ def _run_capture(source, label: str, params: dict, seconds: int, realtime: bool)
     pacer, shown, last_ui = Pacer(LIVE_FPS), -1, 0.0
     worker.start()
     try:
-        while worker.is_alive() or latest["idx"] != shown:
-            if latest["idx"] != shown and latest["jpg"] is not None:
-                shown = latest["idx"]
+        while True:
+            alive, cur = worker.is_alive(), latest["cur"]
+            if cur is not None and cur[0] != shown:
+                shown, frame, motion = cur
                 el = time.perf_counter() - t0
-                feed.markdown(frame_html(latest["jpg"], f"{label} · frame {shown} · {el:.0f}/{seconds} s · "
-                                                        f"{'MOTION' if latest['motion'] else 'still'}",
-                                         latest["motion"]), unsafe_allow_html=True)
+                feed.markdown(frame_html(jpeg(frame), f"{label} · frame {shown} · {el:.0f}/{seconds} s · "
+                                                      f"{'MOTION' if motion else 'still'}", motion),
+                              unsafe_allow_html=True)
                 pacer.shown()
             now = time.perf_counter()
             if now - last_ui > 0.5 and latest["n"]:
                 last_ui = now
                 _metrics(mbox, _stats(det, now - t0, latest["n"]))
                 _chart(cbox, det)
+            if not alive:
+                break
             pacer.wait()
     finally:
         stop.set()                    # Stop button (or any click) reruns the script: end the worker too

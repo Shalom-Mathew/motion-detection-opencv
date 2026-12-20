@@ -9,3 +9,4 @@ sample_data/*.avi
 .env
 # course report, slides and certificate: kept locally, not published
 documentation/
+.wrangler/
