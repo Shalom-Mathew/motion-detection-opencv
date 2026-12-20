@@ -32,11 +32,11 @@
     </div>
     <div class="feed">
       <div class="screen">
-        <img id="frame" alt="Annotated frame">
+        <video id="frame" muted playsinline loop preload="auto" aria-label="Annotated video: amber boxes mark moving objects"></video>
         <div class="status" id="status"></div>
         <div class="controls">
           <button class="btn" id="play">▶ PLAY</button>
-          <select id="speed" aria-label="Playback speed"><option value="1">1×</option><option value="2" selected>2×</option><option value="4">4×</option></select>
+          <select id="speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
           <input type="range" id="seek" min="0" step="1" aria-label="Seek">
           <span class="mono" id="clock"></span>
         </div>

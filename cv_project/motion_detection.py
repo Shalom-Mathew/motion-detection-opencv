@@ -13,6 +13,11 @@ Changes vs. the original:
   * per-event duration / peak area, plus an optional per-frame timeline CSV
   * optional running-average background (--bg running): handles lighting drift
     and removes "ghost" boxes left by objects that were in the first frame
+  * optional OpenCV MOG2 background subtractor (--bg mog2): a per-pixel Gaussian
+    mixture per pixel, more robust to flicker and repetitive background motion
+  * optional downscaled processing (--proc-width): detection runs on a smaller
+    frame, boxes are drawn on the full frame, areas stay in full-frame px²
+  * frames are decoded in a reader thread, so decoding overlaps detection
 
 Usage:
   python motion_detection.py                                   # webcam 0, windows, press q
@@ -22,6 +27,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import queue
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -66,9 +73,15 @@ class MotionDetector:
     clock(idx) gives the timestamp of a frame (default: wall-clock time).
     """
 
+    BG_MODELS = ("first", "running", "mog2")
+
     def __init__(self, min_area: int = 10000, threshold: int = 30, blur: int = 21,
-                 bg: str = "first", alpha: float = 0.05, clock=None):
+                 bg: str = "first", alpha: float = 0.05, clock=None, proc_width: int = 0):
+        if bg not in self.BG_MODELS:
+            raise ValueError(f"bg must be one of {self.BG_MODELS}, got {bg!r}")
         self.min_area, self.threshold, self.blur, self.bg, self.alpha = min_area, threshold, blur, bg, alpha
+        self.proc_width = proc_width      # 0 = process at full size; else downscale wider frames to this width
+        self._mog = None
         self.clock = clock or (lambda idx: datetime.now())
         self.background = None
         self.idx = -1
@@ -83,27 +96,44 @@ class MotionDetector:
         tic = time.perf_counter()
         frame = _to_bgr(frame)
         blur = self.blur
-        gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (blur, blur), 0)
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if self.proc_width and gray.shape[1] > self.proc_width:      # detect on a smaller copy
+            gray = cv2.resize(gray, (self.proc_width, round(gray.shape[0] * self.proc_width / gray.shape[1])),
+                              interpolation=cv2.INTER_AREA)
+            blur = max(3, round(blur * self.proc_width / frame.shape[1]) | 1)   # same blur in scene units
+        gray = cv2.GaussianBlur(gray, (blur, blur), 0)
         if self.background is None:
             self.background = gray.astype("float32")
+            if self.bg == "mog2":
+                self._start_mog(gray)
             return None
         background = self.background
         if gray.shape != background.shape[:2]:   # resolution changed mid-stream
             gray = cv2.resize(gray, (background.shape[1], background.shape[0]))
-            frame = cv2.resize(frame, (background.shape[1], background.shape[0]))
+            if not self.proc_width:
+                frame = cv2.resize(frame, (background.shape[1], background.shape[0]))
 
-        diff = cv2.absdiff(cv2.convertScaleAbs(background), gray)
-        thresh = cv2.dilate(cv2.threshold(diff, self.threshold, 255, cv2.THRESH_BINARY)[1], None, iterations=2)
+        if self.bg == "mog2":
+            if self._mog is None:             # switched to mog2 mid-stream (live UI): learn from the background
+                self._start_mog(cv2.convertScaleAbs(background))
+            diff = self._mog.apply(gray)
+            thresh = cv2.dilate(cv2.threshold(diff, 200, 255, cv2.THRESH_BINARY)[1], None, iterations=2)
+        else:
+            diff = cv2.absdiff(cv2.convertScaleAbs(background), gray)
+            thresh = cv2.dilate(cv2.threshold(diff, self.threshold, 255, cv2.THRESH_BINARY)[1], None, iterations=2)
         cnts, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+        sx, sy = frame.shape[1] / gray.shape[1], frame.shape[0] / gray.shape[0]   # 1.0 unless downscaled
+        min_area = self.min_area / (sx * sy)                  # min_area and reported area are full-frame px²
         area, regions = 0.0, 0
         for c in cnts:
             a = cv2.contourArea(c)
-            if a < self.min_area:
+            if a < min_area:
                 continue
             regions += 1
-            area += a
+            area += a * sx * sy
             x, y, w, h = cv2.boundingRect(c)
+            x, y, w, h = round(x * sx), round(y * sy), round(w * sx), round(h * sy)
             cv2.rectangle(frame, (x, y), (x + w, y + h), (20, 15, 11), 4)     # dark edge +
             cv2.rectangle(frame, (x, y), (x + w, y + h), (32, 176, 255), 2)   # amber box (#FFB020)
         motion = int(regions > 0)
@@ -133,6 +163,14 @@ class MotionDetector:
         cv2.putText(frame, text, (10, 9 + th), cv2.FONT_HERSHEY_SIMPLEX, 0.7, fg_col, 2)
         row["proc_ms"] = round((time.perf_counter() - tic) * 1e3, 3)
         return frame, row, {"gray": gray, "diff": diff, "thresh": thresh}
+
+    def _start_mog(self, gray) -> None:
+        # varThreshold is a squared distance in std-devs; threshold/2 gives 15 at the default 30,
+        # close to OpenCV's default 16. Shadow detection is off: on gray frames it marks dark moving
+        # objects as "shadow" (127) and they would be missed.
+        self._mog = cv2.createBackgroundSubtractorMOG2(history=300, varThreshold=max(4, self.threshold / 2),
+                                                       detectShadows=False)
+        self._mog.apply(gray, learningRate=1.0)
 
     def finish(self) -> None:
         """Close an event that is still open when the stream ends."""
@@ -176,7 +214,8 @@ def detect_motion(source=0, min_area: int = 10000, threshold: int = 30, blur: in
                   out_video: str | None = None, max_frames: int = 0,
                   start_time: datetime | None = None, on_frame=None,
                   warmup: int | None = None, max_read_failures: int | None = None,
-                  realtime: bool = False, detector: MotionDetector | None = None) -> MotionResult:
+                  realtime: bool = False, detector: MotionDetector | None = None,
+                  proc_width: int = 0, threaded: bool = True, queue_size: int = 8) -> MotionResult:
     """Run motion detection over a webcam index or a video file path.
 
     on_frame(idx, annotated_bgr, row, stages) is called after every processed frame
@@ -188,6 +227,9 @@ def detect_motion(source=0, min_area: int = 10000, threshold: int = 30, blur: in
     realtime=True paces a video file at its own frame rate (replaying a file as a live feed).
     detector: pass your own MotionDetector to read its events while the run is going on
     (its clock is replaced by this source's clock; min_area etc. then come from it).
+    proc_width: detect on frames downscaled to this width (0 = full size).
+    threaded: decode in a reader thread (bounded queue of queue_size frames, no frames dropped),
+    so decoding overlaps detection. threaded=False reads inline (same results, slower).
     The camera / file is always released, also when on_frame raises.
     """
     is_cam = isinstance(source, int) or str(source).isdigit()
@@ -205,31 +247,76 @@ def detect_motion(source=0, min_area: int = 10000, threshold: int = 30, blur: in
         # webcam: real wall-clock time; file: position inside the video
         return datetime.now() if is_cam else t0 + timedelta(seconds=idx / fps)
 
-    det = detector or MotionDetector(min_area, threshold, blur, bg, alpha)
+    det = detector or MotionDetector(min_area, threshold, blur, bg, alpha, proc_width=proc_width)
     det.clock = stamp
+    stats = {"dropped": 0, "reopened": False, "skipped": 0}
+    stop = threading.Event()
+    frames: queue.Queue = queue.Queue(maxsize=queue_size)
+    END = object()
+
+    def read_frames():
+        """Owns the capture: read / retry / reopen / warm-up; yields the frames to analyse."""
+        nonlocal cap
+        fails = 0
+        try:
+            while not stop.is_set():
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    # file: end of video. webcam: often a transient hiccup -> retry, then reopen once
+                    fails += 1
+                    stats["dropped"] += 1
+                    if fails <= max_read_failures:
+                        time.sleep(0.01)
+                        continue
+                    if is_cam and not stats["reopened"]:
+                        cap.release()
+                        cap = _open(source, is_cam)
+                        stats["reopened"], fails = True, 0
+                        continue
+                    return
+                fails = 0
+                if stats["skipped"] < warmup:    # let webcam exposure / white balance settle
+                    stats["skipped"] += 1
+                    continue
+                yield frame
+        finally:
+            cap.release()
+
+    def reader():
+        """Reader thread: decode ahead into a bounded queue (waits for the detector, never drops a frame)."""
+        try:
+            for frame in read_frames():
+                while not stop.is_set():
+                    try:
+                        frames.put(frame, timeout=0.1)
+                        break
+                    except queue.Full:
+                        pass
+        except BaseException as e:               # surfaced in the calling thread
+            frames.put(e)
+        finally:
+            frames.put(END)
+
+    def queued_frames():
+        while True:
+            item = frames.get()
+            if item is END:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    th = None
+    if threaded:
+        th = threading.Thread(target=reader, name="motion-reader", daemon=True)
+        th.start()
+    source_frames = queued_frames() if threaded else read_frames()
     writer = None
-    dropped, fails, reopened, skipped = 0, 0, False, 0
     started = time.perf_counter()
     try:
-        while max_frames <= 0 or det.idx + 1 < max_frames:
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                # file: end of video. webcam: often a transient hiccup -> retry, then reopen once
-                fails += 1
-                dropped += 1
-                if fails <= max_read_failures:
-                    time.sleep(0.01)
-                    continue
-                if is_cam and not reopened:
-                    cap.release()
-                    cap = _open(source, is_cam)
-                    reopened, fails = True, 0
-                    continue
+        for frame in source_frames:
+            if max_frames > 0 and det.idx + 1 >= max_frames:
                 break
-            fails = 0
-            if skipped < warmup:          # let webcam exposure / white balance settle
-                skipped += 1
-                continue
             out = det.process(frame)
             if realtime and not is_cam:   # hold each frame until its time in the video
                 lag = (det.idx / fps) - (time.perf_counter() - started)
@@ -253,7 +340,16 @@ def detect_motion(source=0, min_area: int = 10000, threshold: int = 30, blur: in
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
     finally:
-        cap.release()
+        stop.set()
+        if not threaded:
+            source_frames.close()         # releases the capture
+        if th is not None:
+            while th.is_alive():          # unblock the reader if it waits on a full queue
+                try:
+                    frames.get(timeout=0.05)
+                except queue.Empty:
+                    pass
+            th.join()
         if writer:
             writer.release()
         if display:
@@ -262,8 +358,8 @@ def detect_motion(source=0, min_area: int = 10000, threshold: int = 30, blur: in
     det.finish()                  # stream ended while motion was ongoing
     return MotionResult(det.events_frame(), pd.DataFrame(det.timeline), fps, det.idx + 1,
                         {"source": str(source), "min_area": det.min_area, "threshold": det.threshold, "bg": det.bg,
-                         "dropped_reads": dropped if is_cam else 0, "warmup_frames": skipped,
-                         "reopened": reopened})
+                         "dropped_reads": stats["dropped"] if is_cam else 0, "warmup_frames": stats["skipped"],
+                         "reopened": stats["reopened"]})
 
 
 def main(argv=None):
@@ -271,8 +367,9 @@ def main(argv=None):
     ap.add_argument("--source", default="0", help="webcam index or video file path")
     ap.add_argument("--min-area", type=int, default=10000, help="min contour area in px")
     ap.add_argument("--threshold", type=int, default=30, help="pixel difference threshold")
-    ap.add_argument("--bg", choices=["first", "running"], default="first",
-                    help="background model: first frame (original) or running average")
+    ap.add_argument("--bg", choices=list(MotionDetector.BG_MODELS), default="first",
+                    help="background model: first frame (original), running average, or OpenCV MOG2")
+    ap.add_argument("--proc-width", type=int, default=0, help="detect on frames downscaled to this width")
     ap.add_argument("--csv", default="Time_of_movements.csv", help="motion events CSV")
     ap.add_argument("--timeline", help="optional per-frame CSV")
     ap.add_argument("--out", help="optional annotated output video (.mp4)")
@@ -280,7 +377,7 @@ def main(argv=None):
     ap.add_argument("--max-frames", type=int, default=0)
     a = ap.parse_args(argv)
 
-    res = detect_motion(a.source, a.min_area, a.threshold, bg=a.bg, display=not a.no_display,
+    res = detect_motion(a.source, a.min_area, a.threshold, bg=a.bg, display=not a.no_display, proc_width=a.proc_width,
                         out_video=a.out, max_frames=a.max_frames)
     res.events.to_csv(a.csv)
     if a.timeline:

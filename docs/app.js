@@ -16,53 +16,79 @@
   $("tiles").innerHTML = tiles.map(([v, l]) => `<div class="tile"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("");
 
   // ---- feed / player ------------------------------------------------------
-  let V = P, si = 0, timer = null;
-  const seek = $("seek"), play = $("play");
+  // The annotated clip is a real H.264 video (every frame, source frame rate). The readout,
+  // status, stage images and timeline cursor follow the frame on screen: requestVideoFrameCallback
+  // where available, else requestAnimationFrame while playing.
+  let key = "pedestrians", V = P, rowAt = new Map(), shownFrame = -1, shownSample = -1;
+  const video = $("frame"), seek = $("seek"), play = $("play");
+  const hasRVFC = "requestVideoFrameCallback" in HTMLVideoElement.prototype;
 
-  function sampleAt(frame) {           // last recorded sample at or before this frame
+  function sampleAt(frame) {           // last recorded stage sample at or before this frame
     let k = 0;
     V.samples.forEach((s, i) => { if (s.frame <= frame) k = i; });
     return k;
   }
-  const rowOf = (frame) => V.timeline.frame.indexOf(frame);
+  const frameNow = () => Math.min(V.frames - 1, Math.floor(video.currentTime * V.fps + 1e-3));
 
-  function show(i) {
-    si = Math.max(0, Math.min(V.samples.length - 1, i));
-    const s = V.samples[si], r = rowOf(s.frame);
-    $("frame").src = s.src; $("diff").src = s.diff; $("mask").src = s.mask;
-    seek.value = si;
+  function load(k) {
+    key = k; V = D[k];
+    rowAt = new Map(V.timeline.frame.map((f, i) => [f, i]));
+    seek.max = V.frames - 1;
+    video.src = V.video || `assets/${k}.mp4`;
+    video.playbackRate = +$("speed").value;
+    shownFrame = shownSample = -1;
+    drawTimeline();
+    show(0, true);
+  }
+
+  function show(frame, force) {
+    if (frame === shownFrame && !force) return;
+    shownFrame = frame;
+    const r = rowAt.has(frame) ? rowAt.get(frame) : -1;
+    const k = sampleAt(frame);
+    if (k !== shownSample) {           // the small stage images change only every few frames
+      shownSample = k;
+      $("diff").src = V.samples[k].diff; $("mask").src = V.samples[k].mask;
+    }
+    seek.value = frame;
     const moving = r >= 0 && V.timeline.motion[r] === 1;
     const st = $("status");
     st.textContent = moving ? "■ MOTION" : "□ STILL"; st.className = "status " + (moving ? "on" : "off");
-    $("clock").textContent = `${(s.frame / V.fps).toFixed(1)} / ${V.length_s.toFixed(1)} s`;
-    const ev = V.events.findIndex((e) => s.frame >= e.start_frame && s.frame < e.end_frame);
+    $("clock").textContent = `${(frame / V.fps).toFixed(1)} / ${V.length_s.toFixed(1)} s`;
+    const ev = V.events.findIndex((e) => frame >= e.start_frame && frame < e.end_frame);
     $("readout").innerHTML = [
-      ["frame", s.frame], ["objects", r >= 0 ? V.timeline.regions[r] : "-"],
+      ["frame", frame], ["objects", r >= 0 ? V.timeline.regions[r] : "-"],
       ["moving area", r >= 0 ? `${V.timeline.area[r].toLocaleString()} px²` : "-"],
       ["detector", r >= 0 ? `${V.timeline.proc_ms[r].toFixed(2)} ms` : "-"],
       ["event", ev >= 0 ? `#${ev + 1}` : "none"],
     ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
-    drawTimeline(s.frame);
+    const c = $("cursor");
+    if (c) { const x = (1000 * frame) / V.frames; c.setAttribute("x1", x); c.setAttribute("x2", x); }
   }
 
-  function stop() { clearInterval(timer); timer = null; play.textContent = "▶ PLAY"; }
-  function start() {
-    play.textContent = "❚❚ PAUSE";
-    const step = (V.samples[1].frame - V.samples[0].frame) / V.fps * 1000 / +$("speed").value;
-    timer = setInterval(() => show(si + 1 >= V.samples.length ? 0 : si + 1), Math.max(80, step));
+  function tick() {
+    show(frameNow());
+    if (video.paused) return;
+    if (hasRVFC) video.requestVideoFrameCallback(tick); else requestAnimationFrame(tick);
   }
-  play.addEventListener("click", () => (timer ? stop() : start()));
-  $("speed").addEventListener("change", () => { if (timer) { stop(); start(); } });
-  seek.addEventListener("input", () => { stop(); show(+seek.value); });
+  function goTo(frame) { video.currentTime = (frame + 0.5) / V.fps; show(frame); }
+  video.addEventListener("play", () => { play.textContent = "❚❚ PAUSE"; tick(); });
+  video.addEventListener("pause", () => { play.textContent = "▶ PLAY"; show(frameNow()); });
+  video.addEventListener("seeked", () => show(frameNow()));
+  video.addEventListener("click", () => (video.paused ? video.play() : video.pause()));
+  play.addEventListener("click", () => (video.paused ? video.play() : video.pause()));
+  $("speed").addEventListener("change", () => { video.playbackRate = +$("speed").value; });
+  seek.addEventListener("input", () => { video.pause(); goTo(+seek.value); });
+  const stop = () => video.pause();
 
   document.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => {
     document.querySelectorAll(".seg button").forEach((x) => x.setAttribute("aria-selected", x === b));
-    stop(); V = D[b.dataset.src]; seek.max = V.samples.length - 1; renderEvents(); renderPerf(); show(0);
+    stop(); load(b.dataset.src); renderEvents(); renderPerf();
   }));
 
-  // ---- timeline -----------------------------------------------------------
+  // ---- timeline (drawn once per clip; only the cursor moves) ---------------
   const W = 1000, H = 150, top = 22, bottom = 22;
-  function drawTimeline(cursor) {
+  function drawTimeline() {
     const n = V.frames, x = (f) => (W * f) / n;
     const mx = Math.max(...V.timeline.area, 1), y = (a) => H - bottom - (H - bottom - top) * a / mx;
     let s = `<svg viewBox="0 0 ${W} ${H}" width="100%" preserveAspectRatio="none" role="img" aria-label="Motion timeline">`;
@@ -78,13 +104,13 @@
       const anchor = t === 0 ? "start" : t + tick > V.length_s ? "end" : "middle";
       s += `<text x="${x(t * V.fps)}" y="${H - 6}" text-anchor="${anchor}">${t}s</text>`;
     }
-    if (cursor !== undefined) s += `<line x1="${x(cursor)}" x2="${x(cursor)}" y1="${top - 4}" y2="${H - bottom}" stroke="${AMBER}" stroke-width="2"/>`;
+    s += `<line id="cursor" x1="0" x2="0" y1="${top - 4}" y2="${H - bottom}" stroke="${AMBER}" stroke-width="2" vector-effect="non-scaling-stroke"/>`;
     $("tl").innerHTML = s + "</svg>";
     $("truthLegend").innerHTML = V.truth ? `<span style="color:${DATA}">hatched strip</span> = ground truth` : "";
   }
   $("tl").addEventListener("click", (e) => {
     const r = e.currentTarget.getBoundingClientRect();
-    stop(); show(sampleAt(Math.round(V.frames * (e.clientX - r.left) / r.width)));
+    stop(); goTo(Math.round((V.frames - 1) * (e.clientX - r.left) / r.width));
   });
 
   // ---- events -------------------------------------------------------------
@@ -94,7 +120,7 @@
       V.events.map((e, i) => `<tr data-f="${e.start_frame}"><td>${i + 1}</td><td>${(e.start_frame / V.fps).toFixed(2)} s</td><td>${(e.end_frame / V.fps).toFixed(2)} s</td>` +
         `<td>${e.start_frame}–${e.end_frame}</td><td class="num">${e.duration_s.toFixed(1)} s</td><td class="num">${Math.round(e.peak_area).toLocaleString()} px²</td></tr>`).join("") +
       "</tbody>";
-    $("events").querySelectorAll("tbody tr").forEach((tr) => tr.addEventListener("click", () => { stop(); show(sampleAt(+tr.dataset.f + 1)); }));
+    $("events").querySelectorAll("tbody tr").forEach((tr) => tr.addEventListener("click", () => { stop(); goTo(+tr.dataset.f); }));
   }
 
   // ---- perf -----------------------------------------------------------------
@@ -129,6 +155,5 @@
     $("cmpChart").innerHTML = s;
   })();
 
-  seek.max = V.samples.length - 1;
-  renderEvents(); renderPerf(); show(0);
+  load("pedestrians"); renderEvents(); renderPerf();
 })();

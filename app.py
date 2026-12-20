@@ -4,8 +4,10 @@
 """
 from __future__ import annotations
 
+import math
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -19,12 +21,16 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "cv_project"))
 import make_sample_video as gen  # noqa: E402
 from motion_detection import detect_motion  # noqa: E402
+sys.path.insert(0, str(ROOT))
+from smooth_view import Pacer, frame_html, jpeg  # noqa: E402
 
 SAMPLES = {
     "Pedestrians (OpenCV sample, real camera)": ROOT / "sample_data" / "vtest.avi",
     "Synthetic clip with known ground truth": ROOT / "sample_data" / "synthetic_motion.avi",
 }
-THUMB_W = 480
+THUMB_W = 480          # pipeline-stage thumbnails (frame inspector)
+PREVIEW_FPS = 30       # steady display rate of the processing preview
+PREVIEW_MAX_S = 12     # a long video is previewed in about this long (every 2nd/3rd frame), never longer
 
 st.set_page_config(page_title="Motion detection · OpenCV", page_icon=":material/videocam:", layout="wide")
 
@@ -57,36 +63,85 @@ def thumb(img: np.ndarray) -> bytes:
     return cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
 
 
-def run(path: Path, min_area, threshold, bg, max_frames, live=True, keep_frames=True):
+def run(path: Path, min_area, threshold, bg, max_frames, live=True, keep_frames=True, proc_width=0):
+    """Run the detector. live=True shows a smooth preview while it runs: detection runs in a
+    worker thread (its own reader thread decodes ahead), and this thread plays the annotated
+    frames in order at a steady PREVIEW_FPS in one placeholder, never ahead of the detector."""
     cap = cv2.VideoCapture(str(path))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
     cap.release()
     if max_frames:
         total = min(total, max_frames)
     frames, stages = {}, {}
-    bar = st.progress(0.0, text="Starting…") if live else None
-    preview = st.empty() if live else None
+    stop = threading.Event()
+    out = {"res": None, "err": None, "last": -1, "wall": 0.0}
     t0 = time.perf_counter()
 
     def on_frame(idx, frame, row, dbg):
+        if live or keep_frames:
+            frames[idx] = jpeg(frame)                   # 640 px, q70: shown by the preview, kept for the inspector
         if keep_frames:
-            frames[idx] = thumb(frame)
             stages[idx] = {k: thumb(v) for k, v in dbg.items()}
-        if live and (idx % 10 == 0 or idx == total - 1):
-            el = time.perf_counter() - t0
-            bar.progress(min((idx + 1) / total, 1.0),
-                         text=f"frame {idx + 1}/{total} · {(idx + 1) / el:.0f} fps · "
-                              f"{'MOTION' if row['motion'] else 'still'}")
-            if idx % 30 == 0:
-                preview.image(frames.get(idx) or thumb(frame), width=THUMB_W, caption="live preview")
+        out["last"] = idx
+        return not stop.is_set()
 
-    res = detect_motion(str(path), min_area=min_area, threshold=threshold, bg=bg,
-                        max_frames=max_frames, on_frame=on_frame)
-    wall = time.perf_counter() - t0
-    if live:
+    def work():
+        try:
+            out["res"] = detect_motion(str(path), min_area=min_area, threshold=threshold, bg=bg,
+                                       max_frames=max_frames, on_frame=on_frame, proc_width=proc_width)
+        except BaseException as e:      # shown in the page thread
+            out["err"] = e
+        finally:
+            out["wall"] = time.perf_counter() - t0
+
+    if not live:
+        work()
+    else:
+        worker = threading.Thread(target=work, name="motion-worker", daemon=True)
+        bar = st.progress(0.0, text="Starting…")
+        preview = st.empty()
+        stride = max(1, math.ceil(total / (PREVIEW_FPS * PREVIEW_MAX_S)))
+        pacer = Pacer(PREVIEW_FPS)
+        pos, shown_at = 0, -1
+        worker.start()
+        try:
+            while True:
+                done = not worker.is_alive()
+                last = out["last"]
+                if pos > last and done:
+                    break
+                ready = [i for i in range(pos, min(pos + stride, last + 1)) if i in frames]
+                if ready:                                   # next frame in order (skipping `stride - 1`)
+                    i = ready[-1]
+                    if i != shown_at:
+                        el = time.perf_counter() - t0
+                        speed = (last + 1) / el if el > 0 else 0
+                        preview.markdown(frame_html(frames[i], f"frame {i + 1}/{total} · detector {speed:.0f} fps · "
+                                                               f"preview {pacer.fps:.0f} fps"
+                                                               + (" · every %d frames" % stride if stride > 1 else "")),
+                                         unsafe_allow_html=True)
+                        pacer.shown()
+                        shown_at = i
+                        if pacer.ticks % 8 == 0:
+                            bar.progress(min((last + 1) / total, 1.0),
+                                         text=f"analysed {last + 1}/{total} frames · {speed:.0f} fps"
+                                              + (" · done, finishing preview" if done else ""))
+                    pos = i + 1
+                elif pos < last or (done and pos <= last):  # frames arrive in order: `pos` was a background frame
+                    pos += 1
+                    continue
+                pacer.wait()
+        finally:
+            stop.set()                                      # a click during the run reruns the script: stop the worker
+            worker.join()
         bar.empty()
         preview.empty()
-    return res, wall, frames, stages
+        out["preview_fps"] = pacer.fps
+    if out["err"] is not None:
+        raise out["err"]
+    if not keep_frames:
+        frames = {}
+    return out["res"], out["wall"], frames, stages, out.get("preview_fps")
 
 
 def ensure_sample(path: Path) -> Path:
@@ -113,9 +168,13 @@ with st.sidebar:
             min_area=st.slider("Minimum object area (px²)", 200, 20000, 3000, 100, key="live_area",
                                help="Contours smaller than this are ignored. At 640×480 a person is roughly 10–60k px²"),
             threshold=st.slider("Pixel difference threshold", 5, 100, 30, key="live_thr"),
-            bg=st.radio("Background model", ["running", "first"], horizontal=True, key="live_bg",
+            bg=st.radio("Background model", ["running", "first", "mog2"], horizontal=True, key="live_bg",
                         help="running = adapts to lighting changes and to things that stay still; "
-                             "first = first frame forever (original project)"))
+                             "first = first frame forever (original project); "
+                             "mog2 = OpenCV's per-pixel Gaussian-mixture subtractor"),
+            proc_width=st.selectbox("Processing width", [0, 640, 384], index=1, key="live_pw",
+                                    format_func=lambda w: "full size" if w == 0 else f"{w} px (downscaled)",
+                                    help="Detection runs on a downscaled copy; boxes are drawn on the full frame"))
         st.caption("Same pipeline as the recorded demo: grayscale → blur → |frame − background| → threshold → "
                    "dilate → contours ≥ min area.")
     else:
@@ -144,9 +203,14 @@ with st.sidebar:
                          help="Contours smaller than this are ignored (noise, leaves, compression artefacts)")
     threshold = st.slider("Pixel difference threshold", 5, 100, 30,
                           help="How much a pixel must change (0–255) to count as 'changed'")
-    bg = st.radio("Background model", ["running", "first"], horizontal=True,
+    bg = st.radio("Background model", ["running", "first", "mog2"], horizontal=True,
                   help="first = first frame forever (original project). running = slowly updating average, "
-                       "so objects present in frame 0 don't leave 'ghost' boxes and lighting drift is absorbed")
+                       "so objects present in frame 0 don't leave 'ghost' boxes and lighting drift is absorbed. "
+                       "mog2 = OpenCV's per-pixel Gaussian-mixture subtractor (handles flicker; splits events more often)")
+    proc_w = st.selectbox("Processing width", [0, 640, 384], index=1,
+                          format_func=lambda w: "full size" if w == 0 else f"{w} px (downscaled)",
+                          help="Detection runs on a copy downscaled to this width; boxes are drawn on the full "
+                               "frame and areas stay in full-frame px². Smaller = faster, slightly coarser boxes")
     max_s = st.number_input("Limit to first N seconds (0 = whole video)", 0, 3600, 0)
     go = st.button("Detect motion", type="primary", width="stretch", disabled=path is None)
     st.caption("Pipeline: grayscale → Gaussian blur → |frame − background| → threshold → dilate → "
@@ -160,10 +224,11 @@ if go and path is not None:
     cap = cv2.VideoCapture(str(path))
     fps = cap.get(cv2.CAP_PROP_FPS) or 30
     cap.release()
-    res, wall, frames, stages = run(path, min_area, threshold, bg, int(max_s * fps))
-    ss.result = dict(res=res, wall=wall, frames=frames, stages=stages, name=path.name,
+    res, wall, frames, stages, preview_fps = run(path, min_area, threshold, bg, int(max_s * fps), proc_width=proc_w)
+    ss.result = dict(res=res, wall=wall, frames=frames, stages=stages, name=path.name, preview_fps=preview_fps,
                      synthetic="synthetic" in path.name, params=dict(min_area=min_area, threshold=threshold, bg=bg,
-                                                                      max_frames=int(max_s * fps)), path=path)
+                                                                      max_frames=int(max_s * fps), proc_width=proc_w),
+                     path=path)
 
 if "result" not in ss:
     st.info("Pick a video in the sidebar and press **Detect motion**. "
@@ -265,8 +330,8 @@ if view == VIEWS[3]:
         p = R["params"]
         out = []
         for mode in ("first", "running"):
-            r, w, _, _ = run(R["path"], p["min_area"], p["threshold"], mode, p["max_frames"],
-                             live=False, keep_frames=False)
+            r, w, _, _, _ = run(R["path"], p["min_area"], p["threshold"], mode, p["max_frames"],
+                                live=False, keep_frames=False, proc_width=p.get("proc_width", 0))
             out.append(r.timeline.assign(model=mode, t=r.timeline.frame / r.fps))
         both = pd.concat(out)
         ss.compare = both
@@ -288,5 +353,6 @@ if view == VIEWS[4]:
     p = tl.proc_ms
     st.write(f"Per-frame detector cost: median **{p.median():.2f} ms**, p95 **{p.quantile(.95):.2f} ms**, "
              f"max {p.max():.2f} ms → the detector alone could run at ~{1000 / p.median():.0f} fps. "
-             f"End-to-end throughput including decoding and preview was {res.frames / R['wall']:.0f} fps.")
+             f"End-to-end throughput including decoding and preview was {res.frames / R['wall']:.0f} fps"
+             + (f"; the preview was shown at a steady {R['preview_fps']:.0f} fps." if R.get("preview_fps") else "."))
     st.caption(f"Settings: {R['params']} · source {R['name']}")

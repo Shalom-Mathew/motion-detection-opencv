@@ -9,18 +9,19 @@ Three sources, same detector (MotionDetector in cv_project/motion_detection.py),
 from __future__ import annotations
 
 import os
+import threading
 import time
 from pathlib import Path
 
-import cv2
 import pandas as pd
 import streamlit as st
 
 from browser_camera import browser_camera, decode_frame, encode_frame
 from motion_detection import MotionDetector, detect_motion, list_cameras
+from smooth_view import Pacer, frame_html, jpeg
 
 ss = st.session_state
-SHOW_W = 640
+LIVE_FPS = 30                                     # display rate cap; the source sets the real rate
 BROWSER = "Browser camera (also works on the hosted app)"
 REPLAY = "Replay: recorded sample as a live feed"
 ON_SERVER = bool(os.environ.get("RENDER"))      # Render sets RENDER=true; its servers have no camera
@@ -30,17 +31,6 @@ BROWSER_WARMUP = 3                                # frames ignored while the bro
 @st.cache_data(ttl=600, show_spinner="Looking for cameras on this computer…")
 def probe_cameras(nonce: int) -> list[dict]:
     return [] if ON_SERVER else list_cameras(4)
-
-
-def _small(img):
-    h, w = img.shape[:2]
-    if w <= SHOW_W:
-        return img
-    return cv2.resize(img, (SHOW_W, int(h * SHOW_W / w)), interpolation=cv2.INTER_AREA)
-
-
-def _jpg(img) -> bytes:
-    return cv2.imencode(".jpg", _small(img), [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
 
 
 def _stats(det: MotionDetector, elapsed: float, frames_shown: int) -> dict:
@@ -106,27 +96,48 @@ def _summary(det: MotionDetector, label: str):
 
 # ----------------------------------------------------- local camera / replay ----
 def _run_capture(source, label: str, params: dict, seconds: int, realtime: bool):
+    """Capture + detection run in a worker thread (with the detector's own reader thread);
+    this thread shows the newest annotated frame at a steady pace in one placeholder."""
     det = MotionDetector(**params)
     ss.live_det, ss.live_label = det, label
     feed, mbox, cbox = st.empty(), st.empty(), st.empty()
+    stop = threading.Event()
+    latest = {"jpg": None, "idx": -1, "motion": False, "n": 0, "err": None}
     t0 = time.perf_counter()
-    shown = {"n": 0, "last_ui": 0.0}
 
     def on_frame(idx, frame, row, stages):
-        now = time.perf_counter()
-        el = now - t0
-        shown["n"] += 1
-        feed.image(_jpg(frame), caption=f"{label} · frame {idx} · {el:.0f}/{seconds} s", width="stretch")
-        if now - shown["last_ui"] > 0.5:
-            shown["last_ui"] = now
-            _metrics(mbox, _stats(det, el, shown["n"]))
-            _chart(cbox, det)
-        return el < seconds
+        latest.update(jpg=jpeg(frame), idx=idx, motion=bool(row["motion"]), n=latest["n"] + 1)
+        return not stop.is_set() and time.perf_counter() - t0 < seconds
 
+    def work():
+        try:
+            detect_motion(source, realtime=realtime, detector=det, on_frame=on_frame)
+        except IOError as e:
+            latest["err"] = e
+
+    worker = threading.Thread(target=work, name="motion-live", daemon=True)
+    pacer, shown, last_ui = Pacer(LIVE_FPS), -1, 0.0
+    worker.start()
     try:
-        detect_motion(source, realtime=realtime, detector=det, on_frame=on_frame)
-    except IOError as e:
-        st.error(f"Could not open {label}: {e}")
+        while worker.is_alive() or latest["idx"] != shown:
+            if latest["idx"] != shown and latest["jpg"] is not None:
+                shown = latest["idx"]
+                el = time.perf_counter() - t0
+                feed.markdown(frame_html(latest["jpg"], f"{label} · frame {shown} · {el:.0f}/{seconds} s · "
+                                                        f"{'MOTION' if latest['motion'] else 'still'}",
+                                         latest["motion"]), unsafe_allow_html=True)
+                pacer.shown()
+            now = time.perf_counter()
+            if now - last_ui > 0.5 and latest["n"]:
+                last_ui = now
+                _metrics(mbox, _stats(det, now - t0, latest["n"]))
+                _chart(cbox, det)
+            pacer.wait()
+    finally:
+        stop.set()                    # Stop button (or any click) reruns the script: end the worker too
+        worker.join()
+    if latest["err"] is not None:
+        st.error(f"Could not open {label}: {latest['err']}")
         return
     det.finish()
     ss.live_done = True

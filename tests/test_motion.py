@@ -42,6 +42,29 @@ def test_no_motion_and_running_bg():
         assert list(zip(run.events.Start_frame, run.events.End_frame)) == gen.MOTION_RANGES
 
 
+def test_mog2_downscale_and_reader_thread():
+    with tempfile.TemporaryDirectory() as tmp:
+        clip = gen.make(str(Path(tmp) / "clip.avi"))
+        base = detect_motion(clip, min_area=5000)
+        inline = detect_motion(clip, min_area=5000, threaded=False)      # same frames, same results
+        assert base.timeline.drop(columns=["proc_ms", "time"]).equals(inline.timeline.drop(columns=["proc_ms", "time"]))
+        for kw in (dict(bg="mog2"), dict(proc_width=320), dict(proc_width=320, bg="mog2")):
+            res = detect_motion(clip, min_area=5000, **kw)
+            got = list(zip(res.events.Start_frame, res.events.End_frame))
+            assert got == gen.MOTION_RANGES, (kw, got)
+        # areas stay in full-frame px² when detecting on a downscaled copy (block = 120x120 = 14,400)
+        small = detect_motion(clip, min_area=5000, proc_width=320)
+        assert abs(small.timeline.motion_area.max() - base.timeline.motion_area.max()) / base.timeline.motion_area.max() < 0.1
+
+
+def test_stop_early_releases_capture():
+    with tempfile.TemporaryDirectory() as tmp:
+        clip = gen.make(str(Path(tmp) / "clip.avi"))
+        res = detect_motion(clip, min_area=5000, on_frame=lambda *a: a[0] < 20)
+        assert res.frames == 21
+        Path(clip).unlink()            # Windows refuses this while the reader thread still holds the file
+
+
 def test_cli_writes_outputs():
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)

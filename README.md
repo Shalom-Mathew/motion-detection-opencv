@@ -9,7 +9,9 @@ Watches a webcam or video file, boxes anything that moves, and logs every motion
 ## Features
 
 - **Classic frame-differencing pipeline:** grayscale, Gaussian blur, absolute difference against a background, threshold, dilate, then contours above a minimum area.
-- **Two background models:** `first` keeps the first frame (the original behavior). `running` uses a running average, which removes the "ghost" boxes left by objects that were in the first frame and later moved.
+- **Three background models:** `first` keeps the first frame (the original behavior). `running` uses a running average, which removes the "ghost" boxes left by objects that were in the first frame and later moved. `mog2` uses OpenCV's per-pixel Gaussian-mixture subtractor (`createBackgroundSubtractorMOG2`), which copes better with flicker but splits long scenes into more events.
+- **Fast pipeline:** frames are decoded in a reader thread while the detector works (about 1.7× the end-to-end frame rate on the pedestrian clip), and detection can run on a downscaled copy (`--proc-width`, the app uses 640 px) with boxes drawn on the full frame.
+- **Smooth display:** the app runs detection in a worker thread and plays the annotated frames at a steady 30 fps in one placeholder (640 px JPEGs sent inline), instead of a still every 30 frames. The static replay plays an H.264 video of every annotated frame.
 - **Event log CSV** with start, end, duration, frame count and peak moving area for each motion event. An optional **per-frame timeline CSV** and **annotated MP4** are also available.
 - **Video files and webcams.** Webcam handling is robust: it skips warm-up frames before taking the background, retries dropped reads, reopens the camera once (with a DirectShow fallback on Windows), and copes with resolution changes and gray or BGRA frames.
 - **Streamlit console** with:
@@ -58,7 +60,8 @@ venv\Scripts\python cv_project\motion_detection.py --source sample_data\vtest.av
 | `--source` | `0` | Webcam index or video file path |
 | `--min-area` | `10000` | Smallest contour area (px) that counts as motion |
 | `--threshold` | `30` | Pixel difference threshold |
-| `--bg` | `first` | Background model: `first` or `running` |
+| `--bg` | `first` | Background model: `first`, `running` or `mog2` |
+| `--proc-width` | `0` | Detect on frames downscaled to this width (0 = full size) |
 | `--csv` | `Time_of_movements.csv` | Motion events CSV |
 | `--timeline` | | Optional per-frame CSV |
 | `--out` | | Optional annotated video (.mp4) |
